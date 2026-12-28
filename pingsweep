@@ -37,22 +37,31 @@ dig_short_clean() {
   grep -v '^;' | grep -viE 'connection timed out|no servers could be reached|^$' | head -1 | sed 's/\.$//'
 }
 
+# DNS answers are untrusted: accept only host names and IP addresses.
+valid_dns_name() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ ]]; }
+only_ipv4() { grep -E '^[0-9]+(\.[0-9]+){3}$'; }
+only_ipv6() { grep -E '^[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*$'; }
+
 # Reverse DNS (PTR) lookup
 dns_lookup() {
   if command -v dig >/dev/null 2>&1; then
-    dig +time=$dns_timeout +tries=1 +short -x "$1" 2>/dev/null | dig_short_clean
+    local name
+    name="$(dig +time=$dns_timeout +tries=1 +short -x "$1" 2>/dev/null | dig_short_clean)"
+    if valid_dns_name "$name"; then printf '%s\n' "$name"; fi
   fi
 }
 
 dns_a_lookup() {
   if command -v dig >/dev/null 2>&1; then
-    dig +time=$dns_timeout +tries=1 +short A "$1" 2>/dev/null | dig_short_clean
+    valid_dns_name "$1" || return 0
+    dig +time=$dns_timeout +tries=1 +short -t A -q "$1" 2>/dev/null | only_ipv4 | dig_short_clean
   fi
 }
 
 dns_aaaa_lookup() {
   if command -v dig >/dev/null 2>&1; then
-    dig +time=$dns_timeout +tries=1 +short AAAA "$1" 2>/dev/null | dig_short_clean
+    valid_dns_name "$1" || return 0
+    dig +time=$dns_timeout +tries=1 +short -t AAAA -q "$1" 2>/dev/null | only_ipv6 | dig_short_clean
   fi
 }
 
@@ -128,7 +137,7 @@ ipv6_same() {
   local a="$1" b="$2"
   [[ -n "$a" && -n "$b" ]] || return 1
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c "import ipaddress; exit(0 if ipaddress.ip_address('$a') == ipaddress.ip_address('$b') else 1)" 2>/dev/null
+    python3 -I -c 'import ipaddress, sys; a, b = map(ipaddress.ip_address, sys.argv[1:]); sys.exit(a != b)' "$a" "$b" 2>/dev/null
     return $?
   fi
   [[ "$(printf '%s' "$a" | tr 'A-F' 'a-f')" == "$(printf '%s' "$b" | tr 'A-F' 'a-f')" ]]
@@ -165,7 +174,7 @@ ipv4_cidr_contains() {
 extract_prefix64_base() {
   local addr_cidr="$1"
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c "import ipaddress; n=ipaddress.ip_network('$addr_cidr', strict=False); print(':'.join(str(n.network_address).split(':')[:4]))" 2>/dev/null
+    python3 -I -c 'import ipaddress, sys; n = ipaddress.ip_network(sys.argv[1], strict=False); print(":".join(str(n.network_address).split(":")[:4]))' "$addr_cidr" 2>/dev/null
     return $?
   fi
   local addr="${addr_cidr%%/*}"
@@ -332,7 +341,8 @@ iface_ipv6_cidr() {
       ipv4_addr=$(ifconfig "$iface" 2>/dev/null | awk '/inet [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/ && $2 != "127.0.0.1" {print $2; exit}')
       ;;
     Linux)
-      v6_cidr=$(ip -6 -o addr show dev "$iface" scope global 2>/dev/null | awk '{split($4,a,"/"); if(a[2]==64) print $4; exit}')
+      # A DHCPv6 address is a /128 and can be listed first. Prefer a /64, else use its /64.
+      v6_cidr=$(ip -6 -o addr show dev "$iface" scope global 2>/dev/null | awk '{split($4,a,"/"); if (a[2]==64) {found=$4; exit} if (!other) other=a[1]"/64"} END {print (found ? found : other)}')
       ipv4_addr=$(ip -4 -o addr show dev "$iface" scope global 2>/dev/null | awk '{print $4; exit}' | cut -d/ -f1)
       ;;
   esac
@@ -435,7 +445,7 @@ status_arrow() {
 ipv6_addr_label() {
   local addr="$1"
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c "import ipaddress; print(ipaddress.ip_address('$addr').compressed)" 2>/dev/null && return
+    python3 -I -c 'import ipaddress, sys; print(ipaddress.ip_address(sys.argv[1]).compressed)' "$addr" 2>/dev/null && return
   fi
   printf '%s' "$addr"
 }
